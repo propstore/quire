@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import json
 import threading
 import time
@@ -22,6 +23,10 @@ from dulwich.repo import BaseRepo, MemoryRepo, Repo
 from quire.notes import NotesRef, read_git_note, remove_git_note, write_git_note
 from quire.refs import RefName
 from quire.tree_path import GitTreePath
+
+# Git's transfer.unpackLimit default: a write of fewer objects stays loose, a
+# write of this many or more is kept as one pack.
+_UNPACK_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -702,7 +707,8 @@ class GitStore:
                 PurePosixPath(path).parts: sha for path, sha in normalized_entries.items()
             })
             self._assert_branch_heads(heads)
-            root_tree = self._build_tree_from_flat(normalized_entries)
+            written: list[Blob | Tree | Commit] = []
+            root_tree = self._build_tree_from_flat(normalized_entries, written)
 
             commit = Commit()
             commit.tree = root_tree.id
@@ -719,7 +725,8 @@ class GitStore:
                 ObjectID(parent if isinstance(parent, bytes) else parent.encode("ascii"))
                 for parent in parents
             ]
-            self._repo.object_store.add_object(commit)
+            written.append(commit)
+            self._write_objects(written)
             self._remember_object(root_tree)
             self._remember_object(commit)
 
@@ -1310,7 +1317,6 @@ class GitStore:
     ) -> str:
         branch_name = self._resolve_write_branch_name(branch)
         branch_ref = f"refs/heads/{branch_name}".encode()
-        store = self._repo.object_store
         tip_sha = _ref_get(self._repo.refs, branch_ref)
         if expected_head is not None:
             _assert_ref_equals(self._repo.refs, branch_name, branch_ref, expected_head.encode("ascii"))
@@ -1337,10 +1343,9 @@ class GitStore:
         ]
 
         _assert_ref_equals(self._repo.refs, branch_name, branch_ref, tip_sha)
-        for blob in add_blobs.values():
-            store.add_object(blob)
+        written: list[Blob | Tree | Commit] = list(add_blobs.values())
         add_blob_ids = {parts: blob.id for parts, blob in add_blobs.items()}
-        root_tree = self._apply_tree_changes(base_tree, add_blob_ids, delete_parts)
+        root_tree = self._apply_tree_changes(base_tree, add_blob_ids, delete_parts, written)
         commit = Commit()
         commit.tree = root_tree.id
         commit.author = self._policy.author
@@ -1353,7 +1358,8 @@ class GitStore:
         commit.commit_timezone = 0
         commit.author_timezone = 0
         commit.parents = parents
-        store.add_object(commit)
+        written.append(commit)
+        self._write_objects(written)
         self._remember_object(commit)
         if not _ref_set_if_equals(self._repo.refs, branch_ref, tip_sha, commit.id):
             actual_head = _ref_get(self._repo.refs, branch_ref)
@@ -1445,7 +1451,10 @@ class GitStore:
         base_tree: Tree | None,
         adds: Mapping[tuple[str, ...], bytes],
         deletes: Sequence[tuple[str, ...]],
+        written: list[Blob | Tree | Commit],
     ) -> Tree:
+        """The root tree after ``adds`` and ``deletes``; new trees are appended
+        to ``written`` for the caller to write with the commit."""
         self._check_add_path_conflicts(adds)
         touched_dirs: set[tuple[str, ...]] = {()}
         add_parent_dirs: set[tuple[str, ...]] = set()
@@ -1485,7 +1494,7 @@ class GitStore:
             name = parts[-1]
             entries = entries_by_dir[parent]
             existing = entries.get(name)
-            if existing is not None and isinstance(self._cached_object(existing[1]), Tree):
+            if existing is not None and stat.S_ISDIR(existing[0]):
                 raise ValueError(f"path conflict at {'/'.join(parts)}")
             entries[name] = (0o100644, sha)
 
@@ -1496,7 +1505,7 @@ class GitStore:
             if delete_entries is None:
                 continue
             existing = delete_entries.get(name)
-            if existing is not None and not isinstance(self._cached_object(existing[1]), Tree):
+            if existing is not None and not stat.S_ISDIR(existing[0]):
                 delete_entries.pop(name)
 
         root_tree: Tree | None = None
@@ -1511,7 +1520,7 @@ class GitStore:
             tree = Tree()
             for name, (mode, sha) in sorted(entries.items()):
                 _tree_add(tree, name.encode("utf-8"), mode, sha)
-            self._repo.object_store.add_object(tree)
+            written.append(tree)
             self._remember_object(tree)
             if not directory:
                 root_tree = tree
@@ -1550,7 +1559,18 @@ class GitStore:
             obj = next_obj
         return obj
 
-    def _build_tree_from_flat(self, entries: dict[str, bytes]) -> Tree:
+    def _write_objects(self, objects: Sequence[Blob | Tree | Commit]) -> None:
+        """Write a commit's new objects at once, by git's ``transfer.unpackLimit``
+        rule (default 100): fewer stay loose, so small commits add no packs; at
+        or above it they go in one pack instead of one file each."""
+        store = self._repo.object_store
+        if len(objects) < _UNPACK_LIMIT:
+            for obj in objects:
+                store.add_object(obj)
+        else:
+            store.add_objects([(obj, None) for obj in objects])
+
+    def _build_tree_from_flat(self, entries: dict[str, bytes], written: list[Blob | Tree | Commit]) -> Tree:
         direct_blobs: dict[tuple[str, ...], list[tuple[str, bytes]]] = {(): []}
         child_dirs: dict[tuple[str, ...], set[str]] = {(): set()}
 
@@ -1579,7 +1599,7 @@ class GitStore:
             for dirname in sorted(child_dirs[directory]):
                 subtree = built_trees[(*directory, dirname)]
                 _tree_add(tree, dirname.encode("utf-8"), 0o040000, subtree.id)
-            self._repo.object_store.add_object(tree)
+            written.append(tree)
             self._remember_object(tree)
             built_trees[directory] = tree
 
