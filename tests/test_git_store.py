@@ -1012,3 +1012,58 @@ def test_free_note_helpers_work_with_plain_dulwich_repo():
     assert read_git_note(repo, notes_ref, blob.id) == b"helper payload"
     assert remove_git_note(repo, notes_ref, blob.id) is not None
     assert read_git_note(repo, notes_ref, blob.id) is None
+
+
+def _loose_object_count(root: Path) -> int:
+    objects = root / ".git" / "objects"
+    return sum(1 for folder in objects.iterdir() if len(folder.name) == 2 for _ in folder.iterdir())
+
+
+def _pack_count(root: Path) -> int:
+    return len(list((root / ".git" / "objects" / "pack").glob("*.pack")))
+
+
+def test_a_large_commit_writes_its_objects_as_one_pack(tmp_path):
+    # Git's transfer.unpackLimit (default 100): at or above it, objects are kept as one pack.
+    root = tmp_path / "repo"
+    store = GitStore.init(root)
+    adds = {f"readings/{index:04d}.yaml": f"value: {index}\n".encode() for index in range(300)}
+    try:
+        store.commit_files(adds, "a run")
+        assert _pack_count(root) == 1
+        assert _loose_object_count(root) == 0
+    finally:
+        store.raw_repo.close()
+
+    reopened = GitStore.open(root)
+    try:
+        assert reopened.read_file("readings/0123.yaml") == b"value: 123\n"
+        assert sorted(path for path, _sha in reopened.iter_flat_tree_entries()) == sorted(adds)
+    finally:
+        reopened.raw_repo.close()
+
+
+def test_a_small_commit_keeps_its_objects_loose(tmp_path):
+    # Below git's transfer.unpackLimit (100) objects stay loose, so small commits add no packs.
+    root = tmp_path / "repo"
+    store = GitStore.init(root)
+    try:
+        store.commit_files({"docs/a.yaml": b"a: 1\n", "docs/b.yaml": b"b: 2\n"}, "small")
+        assert _pack_count(root) == 0
+        assert _loose_object_count(root) == 5
+        assert store.read_file("docs/b.yaml") == b"b: 2\n"
+    finally:
+        store.raw_repo.close()
+
+
+def test_a_large_flat_tree_commit_writes_one_pack(tmp_path):
+    root = tmp_path / "repo"
+    store = GitStore.init(root)
+    try:
+        entries = {f"n/{index:04d}.yaml": store.store_blob(f"v: {index}\n".encode()) for index in range(150)}
+        packs_before = _pack_count(root)
+        store.commit_flat_tree(entries, "flat", parents=[])
+        assert _pack_count(root) == packs_before
+        assert store.read_file("n/0042.yaml") == b"v: 42\n"
+    finally:
+        store.raw_repo.close()

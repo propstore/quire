@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cache
 import json
 from typing import Any, TypeVar
 
@@ -12,12 +13,19 @@ from quire.documents.schema import convert_document_value, decode_document_bytes
 TDocument = TypeVar("TDocument")
 
 
+@cache
+def _struct_fields(cls: type[msgspec.Struct]) -> tuple[msgspec.structs.FieldInfo, ...]:
+    """A struct class's fields, read once per class: msgspec rebuilds them from
+    the class annotations on every call."""
+    return msgspec.structs.fields(cls)
+
+
 def _prune_none(value: object) -> object:
     """Omit null struct fields only when null is their declared default."""
     if isinstance(value, msgspec.Struct):
         payload = msgspec.to_builtins(value)
         if isinstance(payload, dict):
-            for field in msgspec.structs.fields(value):
+            for field in _struct_fields(type(value)):
                 item = getattr(value, field.name)
                 if item is None and field.default is None:
                     payload.pop(field.encode_name, None)

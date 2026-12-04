@@ -135,6 +135,8 @@ directly. See [Working with document families](docs/families.md).
 operate on Git objects. A call such as `commit_files()` does not write the
 corresponding files into the repository directory. `materialize()` and
 `materialize_worktree()` are explicit side doors for callers that need files.
+A commit writes its new objects at once, as Git does on receipt
+(`transfer.unpackLimit`): fewer than 100 stay loose, more go in one pack.
 
 `GitStore` also provides lazy tree and history traversal, typed refs and notes,
 merge-base and parent inspection, dry-run unreachable-object reporting, and a
